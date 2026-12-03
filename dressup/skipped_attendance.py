@@ -15,12 +15,12 @@ Key design feature:
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from itertools import groupby
 
 import frappe
 from frappe import _
-from frappe.utils import add_days, cint, flt, getdate, today
+from frappe.utils import add_days, cint, flt, get_datetime, getdate, today
 
 from hrms.hr.doctype.employee_checkin.employee_checkin import (
 	get_overtime_data,
@@ -869,8 +869,16 @@ def _recheck_all_absent_attendance(
 	}
 
 
+def _to_shift_datetime(attendance_date, shift_time) -> datetime:
+	"""Combine attendance_date with a Shift Type Time field (timedelta or time/str)."""
+	base = datetime.combine(getdate(attendance_date), datetime.min.time())
+	if isinstance(shift_time, timedelta):
+		return base + shift_time
+	return get_datetime(f"{getdate(attendance_date)} {shift_time}")
+
+
 def _calculate_attendance(shift_doc, employee: str, attendance_date, logs: list):
-	"""Calculate attendance status and timings using Shift Type rules."""
+	"""Calculate attendance status and timings using First In and Last Out."""
 	working_hours_threshold_for_half_day = flt(shift_doc.working_hours_threshold_for_half_day)
 	working_hours_threshold_for_absent = flt(shift_doc.working_hours_threshold_for_absent)
 
@@ -878,11 +886,40 @@ def _calculate_attendance(shift_doc, employee: str, attendance_date, logs: list)
 		working_hours_threshold_for_half_day = working_hours_threshold_for_half_day / 2
 		working_hours_threshold_for_absent = working_hours_threshold_for_absent / 2
 
-	return shift_doc.get_attendance(
-		logs,
-		working_hours_threshold_for_absent,
-		working_hours_threshold_for_half_day,
-	)
+	sorted_logs = sorted(logs, key=lambda l: get_datetime(l.get("time")))
+	in_time = get_datetime(sorted_logs[0].get("time"))
+	out_time = get_datetime(sorted_logs[-1].get("time")) if len(sorted_logs) >= 2 else None
+
+	if out_time and out_time > in_time:
+		working_hours = flt((out_time - in_time).total_seconds() / 3600.0, 2)
+	else:
+		working_hours = 0.0
+
+	if working_hours_threshold_for_absent and working_hours < working_hours_threshold_for_absent:
+		status = "Absent"
+	elif working_hours_threshold_for_half_day and working_hours < working_hours_threshold_for_half_day:
+		status = "Half Day"
+	else:
+		status = "Present"
+
+	late_entry = False
+	early_exit = False
+
+	if shift_doc.start_time is not None and shift_doc.end_time is not None:
+		shift_start = _to_shift_datetime(attendance_date, shift_doc.start_time)
+		shift_end = _to_shift_datetime(attendance_date, shift_doc.end_time)
+		if shift_end < shift_start:
+			shift_end = shift_end + timedelta(days=1)
+
+		if cint(shift_doc.enable_late_entry_marking):
+			grace_in = timedelta(minutes=cint(shift_doc.late_entry_grace_period))
+			late_entry = in_time > (shift_start + grace_in)
+
+		if cint(shift_doc.enable_early_exit_marking) and out_time:
+			grace_out = timedelta(minutes=cint(shift_doc.early_exit_grace_period))
+			early_exit = out_time < (shift_end - grace_out)
+
+	return status, working_hours, late_entry, early_exit, in_time, out_time
 
 
 def _update_attendance_in_place(
