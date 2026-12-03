@@ -56,19 +56,11 @@ class FixAttendancePage {
 			change: () => this.toggle_department_filter(),
 		});
 
-		this.filters.from_date = this.page.add_field({
-			fieldname: "from_date",
-			label: __("From Date"),
-			fieldtype: "Date",
-			default: seven_days_ago,
-			reqd: 1,
-		});
-
-		this.filters.to_date = this.page.add_field({
-			fieldname: "to_date",
-			label: __("To Date"),
-			fieldtype: "Date",
-			default: today,
+		this.filters.date_range = this.page.add_field({
+			fieldname: "date_range",
+			label: __("Date Range"),
+			fieldtype: "DateRange",
+			default: [seven_days_ago, today],
 			reqd: 1,
 		});
 
@@ -107,11 +99,12 @@ class FixAttendancePage {
 
 	get_filter_values() {
 		const mode = this.get_filter_value("mode") || "Fix All Attendance by Checkins";
-		const from_date = this.get_filter_value("from_date");
-		const to_date = this.get_filter_value("to_date");
+		const date_range = this.get_filter_value("date_range");
+		const from_date = Array.isArray(date_range) ? date_range[0] : "";
+		const to_date = Array.isArray(date_range) ? date_range[1] : "";
 
 		if (!from_date || !to_date) {
-			frappe.msgprint(__("Please select both From Date and To Date."));
+			frappe.msgprint(__("Please select a Date Range."));
 			return null;
 		}
 		if (from_date > to_date) {

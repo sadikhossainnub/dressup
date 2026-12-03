@@ -8,7 +8,10 @@
 
 frappe.ui.form.on("Attendance", {
 	refresh(frm) {
-		if (!frm.doc.__islocal && frm.doc.docstatus === 1 && frm.doc.status === "Absent") {
+		const is_fixable =
+			frm.doc.status === "Absent" ||
+			(frm.doc.status === "Half Day" && frm.doc.half_day_status === "Absent");
+		if (!frm.doc.__islocal && frm.doc.docstatus === 1 && is_fixable) {
 			frm.add_custom_button(
 				__("Recheck Skipped Checkin"),
 				() => _recheck_single_attendance(frm),

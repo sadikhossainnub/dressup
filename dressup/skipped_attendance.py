@@ -158,7 +158,48 @@ def _recheck_skipped_checkins_internal(
 					)
 			continue
 
-		# If an Attendance exists: check if it's an auto-marked Absent
+		# If an Attendance exists: check if it's Half Day with Other Half Absent or auto-marked Absent
+		if _is_half_day_absent_other_half(attendance):
+			if calc_status == "Absent":
+				untouched.append(
+					_row(
+						emp,
+						emp_name,
+						att_date,
+						checkin_names,
+						attendance.name,
+						_("Half Day (Other Half: Correctly Absent ({0}h))").format(working_hours),
+					)
+				)
+				continue
+
+			target_remark = _("Half Day (Other Half: Absent → will update to Present ({0}h))").format(
+				working_hours
+			)
+			to_fix.append(
+				_row(emp, emp_name, att_date, checkin_names, attendance.name, target_remark)
+			)
+			if not dry_run:
+				try:
+					_update_attendance_in_place(
+						attendance.name,
+						resolved_shift,
+						"Half Day",
+						working_hours,
+						late_entry,
+						early_exit,
+						in_time,
+						out_time,
+						checkin_names,
+						group_logs,
+						half_day_status="Present",
+					)
+				except Exception as exc:
+					failed.append(
+						_row(emp, emp_name, att_date, checkin_names, attendance.name, str(exc))
+					)
+			continue
+
 		if not _is_auto_marked_absent(attendance):
 			# Present / Half Day / On Leave / manual Absent — keep untouched
 			untouched.append(
@@ -269,7 +310,16 @@ def recheck_all_attendance(
 	attendance_records = frappe.get_all(
 		"Attendance",
 		filters=attendance_filters,
-		fields=["name", "employee", "employee_name", "attendance_date", "status", "shift"],
+		fields=[
+			"name",
+			"employee",
+			"employee_name",
+			"attendance_date",
+			"status",
+			"half_day_status",
+			"leave_application",
+			"shift",
+		],
 		order_by="attendance_date, employee",
 	)
 
@@ -373,6 +423,55 @@ def recheck_all_attendance(
 			) = _calculate_attendance(resolved_shift, emp, att_date, logs)
 
 			checkin_names = [l.name for l in logs]
+
+			if _is_half_day_absent_other_half(att_record):
+				if calc_status == "Absent":
+					untouched.append(
+						_row(
+							emp,
+							emp_name,
+							att_date,
+							checkin_names,
+							att_name,
+							_("Half Day (Other Half: Correctly Absent ({0}h))").format(working_hours),
+						)
+					)
+					continue
+
+				target_remark = _("Half Day (Other Half: Absent → will update to Present ({0}h))").format(
+					working_hours
+				)
+				to_fix.append(
+					_row(emp, emp_name, att_date, checkin_names, att_name, target_remark)
+				)
+
+				if not dry_run:
+					try:
+						_update_attendance_in_place(
+							att_name,
+							resolved_shift,
+							"Half Day",
+							working_hours,
+							late_entry,
+							early_exit,
+							in_time,
+							out_time,
+							checkin_names,
+							logs,
+							half_day_status="Present",
+						)
+					except Exception as exc:
+						failed.append(
+							_row(
+								emp,
+								emp_name,
+								att_date,
+								checkin_names,
+								att_name,
+								str(exc),
+							)
+						)
+				continue
 
 			# Check if status needs update
 			if calc_status == current_status:
@@ -535,14 +634,31 @@ def recheck_single_attendance(attendance_name: str, dry_run: int | bool = 1) -> 
 	) = _calculate_attendance(resolved_shift, emp, att_date, logs)
 
 	checkin_names = [l.name for l in logs]
+	is_half_day_other_absent = _is_half_day_absent_other_half(att)
+
+	if is_half_day_other_absent:
+		current_label = _("Half Day (Other Half: Absent)")
+		if calc_status == "Absent":
+			target_status = "Half Day"
+			target_half_day_status = "Absent"
+			new_label = _("Half Day (Other Half: Absent)")
+		else:
+			target_status = "Half Day"
+			target_half_day_status = "Present"
+			new_label = _("Half Day (Other Half: Present)")
+	else:
+		current_label = att.status
+		target_status = calc_status
+		target_half_day_status = None
+		new_label = calc_status
 
 	if dry_run:
 		return {
 			"found": True,
 			"dry_run": 1,
 			"attendance": att.name,
-			"current_status": att.status,
-			"new_status": calc_status,
+			"current_status": current_label,
+			"new_status": new_label,
 			"working_hours": working_hours,
 			"in_time": str(in_time) if in_time else "",
 			"out_time": str(out_time) if out_time else "",
@@ -552,11 +668,23 @@ def recheck_single_attendance(attendance_name: str, dry_run: int | bool = 1) -> 
 			"shift": resolved_shift.name,
 		}
 
+	if is_half_day_other_absent and calc_status == "Absent":
+		return {
+			"found": True,
+			"dry_run": 0,
+			"success": False,
+			"new_status": new_label,
+			"working_hours": working_hours,
+			"message": _(
+				"Working hours ({0} hrs) are below threshold; Other Half remains Absent."
+			).format(working_hours),
+		}
+
 	# Apply in-place update
 	_update_attendance_in_place(
 		att.name,
 		resolved_shift,
-		calc_status,
+		target_status,
 		working_hours,
 		late_entry,
 		early_exit,
@@ -564,6 +692,7 @@ def recheck_single_attendance(attendance_name: str, dry_run: int | bool = 1) -> 
 		out_time,
 		checkin_names,
 		logs,
+		half_day_status=target_half_day_status,
 	)
 
 	if not frappe.flags.in_test:
@@ -573,11 +702,11 @@ def recheck_single_attendance(attendance_name: str, dry_run: int | bool = 1) -> 
 		"found": True,
 		"dry_run": 0,
 		"success": True,
-		"new_status": calc_status,
+		"new_status": new_label,
 		"working_hours": working_hours,
 		"message": _(
 			"Attendance {0} updated to {1} ({2} hrs) and {3} checkin log(s) linked."
-		).format(att.name, calc_status, working_hours, len(logs)),
+		).format(att.name, new_label, working_hours, len(logs)),
 	}
 
 
@@ -665,10 +794,10 @@ def _recheck_all_absent_attendance(
 ) -> dict:
 	"""Check all Absent attendance records and fix based on checkins."""
 	
-	# Build filters for Absent attendance
+	# Build filters for Absent attendance (including Half Day Leave with Other Half Absent)
 	attendance_filters = {
 		"docstatus": 1,
-		"status": "Absent",
+		"status": ("in", ["Absent", "Half Day"]),
 		"attendance_date": ("between", [from_date, to_date]),
 	}
 	if employee:
@@ -676,13 +805,25 @@ def _recheck_all_absent_attendance(
 	if shift_type:
 		attendance_filters["shift"] = shift_type
 
-	# Fetch all Absent attendance records
+	# Fetch candidate attendance records
 	attendance_records = frappe.get_all(
 		"Attendance",
 		filters=attendance_filters,
-		fields=["name", "employee", "employee_name", "attendance_date", "shift"],
+		fields=[
+			"name",
+			"employee",
+			"employee_name",
+			"attendance_date",
+			"status",
+			"half_day_status",
+			"shift",
+		],
 		order_by="attendance_date, employee",
 	)
+	attendance_records = [
+		r for r in attendance_records
+		if r.status == "Absent" or _is_half_day_absent_other_half(r)
+	]
 
 	if not attendance_records:
 		return {
@@ -782,6 +923,7 @@ def _recheck_all_absent_attendance(
 			) = _calculate_attendance(resolved_shift, emp, att_date, logs)
 
 			checkin_names = [l.name for l in logs]
+			is_half_day_other_absent = _is_half_day_absent_other_half(att_record)
 
 			# Check if status should change
 			if calc_status == "Absent":
@@ -793,14 +935,23 @@ def _recheck_all_absent_attendance(
 						att_date,
 						checkin_names,
 						att_name,
-						_("Correctly Absent ({0}h < threshold)").format(working_hours),
+						(
+							_("Half Day (Other Half: Correctly Absent ({0}h < threshold))").format(working_hours)
+							if is_half_day_other_absent
+							else _("Correctly Absent ({0}h < threshold)").format(working_hours)
+						),
 					)
 				)
 				continue
 
-			# Status should change from Absent to Present/Half Day
-			target_remark = _("Absent → will update to {0} ({1}h)").format(
-				calc_status, working_hours
+			target_status = "Half Day" if is_half_day_other_absent else calc_status
+			target_half_day_status = "Present" if is_half_day_other_absent else None
+
+			# Status should change from Absent to Present/Half Day (or Other Half Absent -> Present)
+			target_remark = (
+				_("Half Day (Other Half: Absent → will update to Present ({0}h))").format(working_hours)
+				if is_half_day_other_absent
+				else _("Absent → will update to {0} ({1}h)").format(calc_status, working_hours)
 			)
 			to_fix.append(
 				_row(emp, emp_name, att_date, checkin_names, att_name, target_remark)
@@ -811,7 +962,7 @@ def _recheck_all_absent_attendance(
 					_update_attendance_in_place(
 						att_name,
 						resolved_shift,
-						calc_status,
+						target_status,
 						working_hours,
 						late_entry,
 						early_exit,
@@ -819,6 +970,7 @@ def _recheck_all_absent_attendance(
 						out_time,
 						checkin_names,
 						logs,
+						half_day_status=target_half_day_status,
 					)
 				except Exception as exc:
 					failed.append(
@@ -933,6 +1085,7 @@ def _update_attendance_in_place(
 	out_time,
 	checkin_names: list[str],
 	logs: list[dict],
+	half_day_status: str | None = None,
 ):
 	"""Update Attendance record in-place without cancelling, and link checkins."""
 	update_values = {
@@ -944,6 +1097,8 @@ def _update_attendance_in_place(
 		"out_time": out_time,
 		"shift": shift_doc.name,
 	}
+	if half_day_status is not None:
+		update_values["half_day_status"] = half_day_status
 
 	# Check overtime if Present
 	overtime_type = logs[0].get("overtime_type")
@@ -1046,6 +1201,14 @@ def _get_skipped_checkins(
 	)
 
 
+def _is_half_day_absent_other_half(att_record) -> bool:
+	"""Return True if Attendance is Half Day (Leave) with Status for Other Half = Absent."""
+	return (
+		att_record.get("status") == "Half Day"
+		and att_record.get("half_day_status") == "Absent"
+	)
+
+
 def _get_submitted_attendance(employee: str, attendance_date) -> dict | None:
 	records = frappe.get_all(
 		"Attendance",
@@ -1054,7 +1217,7 @@ def _get_submitted_attendance(employee: str, attendance_date) -> dict | None:
 			"attendance_date": attendance_date,
 			"docstatus": 1,
 		},
-		fields=["name", "status"],
+		fields=["name", "status", "half_day_status"],
 		limit=1,
 	)
 	return records[0] if records else None
